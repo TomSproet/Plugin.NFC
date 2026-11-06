@@ -54,6 +54,8 @@ namespace Plugin.NFC
 		readonly NfcAdapter _nfcAdapter;
 
 		bool _isListening;
+		bool _wantsListening;
+		string[][] _lastTechList;
 		bool _isWriting;
 		bool _isFormatting;
 		Tag _currentTag;
@@ -120,43 +122,78 @@ namespace Plugin.NFC
 			if (_nfcAdapter == null)
 				return;
 
-			var intent = new Intent(CurrentActivity, CurrentActivity.GetType()).AddFlags(ActivityFlags.SingleTop);
+			// Register the intent to listen. The actual foreground dispatch can only
+			// be enabled while the activity is resumed; when this is called too early
+			// (e.g. from Application.OnStart, before the activity reached the resumed
+			// state) or while no activity is attached, keep the intent and re-arm on
+			// the next OnResume (see HandleOnResume).
+			_wantsListening = true;
+			_lastTechList = techList;
 
-			// We don't use MonoAndroid12.0 as targetframework for easier backward compatibility:
-			// MonoAndroid12.0 needs JDK 11.
-			PendingIntentFlags pendingIntentFlags = 0;
+			EnableForegroundDispatchSafely();
+		}
+
+		/// <summary>
+		/// Enables the foreground dispatch without throwing when the activity is not
+		/// (yet) resumed. Idempotent: safe to call on every resume.
+		/// </summary>
+		void EnableForegroundDispatchSafely()
+		{
+			if (!_wantsListening)
+				return;
+
+			var activity = CrossNFC.lifecycleListener?.Activity;
+			if (activity is null || activity.IsDestroyed || activity.IsFinishing)
+				return;
+
+			if (!_nfcAdapter.IsEnabled)
+				return;
+
+			var wasListening = _isListening;
+			try
+			{
+				var intent = new Intent(activity, activity.GetType()).AddFlags(ActivityFlags.SingleTop);
+
+				// We don't use MonoAndroid12.0 as targetframework for easier backward compatibility:
+				// MonoAndroid12.0 needs JDK 11.
+				PendingIntentFlags pendingIntentFlags = 0;
 
 #if NET6_0_OR_GREATER
-            if (Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.S)
-                pendingIntentFlags |= PendingIntentFlags.Mutable;
+				if (Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.S)
+					pendingIntentFlags |= PendingIntentFlags.Mutable;
 #else
-            if ((int)Android.OS.Build.VERSION.SdkInt >= 31) //Android.OS.BuildVersionCodes.S
-				pendingIntentFlags |= (PendingIntentFlags)33554432; //PendingIntentFlags.Mutable
+				if ((int)Android.OS.Build.VERSION.SdkInt >= 31) //Android.OS.BuildVersionCodes.S
+					pendingIntentFlags |= (PendingIntentFlags)33554432; //PendingIntentFlags.Mutable
 #endif
 
-            var pendingIntent = PendingIntent.GetActivity(CurrentActivity, 0, intent, pendingIntentFlags);
+				var pendingIntent = PendingIntent.GetActivity(activity, 0, intent, pendingIntentFlags);
 
-			var ndefFilter = new IntentFilter(NfcAdapter.ActionNdefDiscovered);
-			ndefFilter.AddDataType("*/*");
+				var ndefFilter = new IntentFilter(NfcAdapter.ActionNdefDiscovered);
+				ndefFilter.AddDataType("*/*");
 
-			var tagFilter = new IntentFilter(NfcAdapter.ActionTagDiscovered);
-			tagFilter.AddCategory(Intent.CategoryDefault);
+				var tagFilter = new IntentFilter(NfcAdapter.ActionTagDiscovered);
+				tagFilter.AddCategory(Intent.CategoryDefault);
 
-			var filters = new IntentFilter[] { ndefFilter, tagFilter };
+				var filters = new IntentFilter[] { ndefFilter, tagFilter };
 
-            if (CurrentActivity is not null && !CurrentActivity.IsDestroyed && !CurrentActivity.IsFinishing)
-            {
-                _nfcAdapter.EnableForegroundDispatch(CurrentActivity, pendingIntent, filters, techList);
+				_nfcAdapter.EnableForegroundDispatch(activity, pendingIntent, filters, _lastTechList);
 
+				_isListening = true;
+			}
+			catch (Java.Lang.IllegalStateException)
+			{
+				// "Foreground dispatch can only be enabled when your activity is
+				// resumed": the activity exists but is not resumed yet (lifecycle/OEM
+				// timing). Keep _wantsListening and re-arm via HandleOnResume.
+				_isListening = false;
+			}
+			catch (Java.Lang.SecurityException)
+			{
+				_isListening = false;
+			}
 
-                _isListening = true;
-                OnTagListeningStatusChanged?.Invoke(_isListening);
-            }
-            else
-            {
-                _isListening = false;
-                OnTagListeningStatusChanged?.Invoke(_isListening);
-            }
+			if (_isListening != wasListening)
+				OnTagListeningStatusChanged?.Invoke(_isListening);
 		}
 
 
@@ -166,12 +203,24 @@ namespace Plugin.NFC
 		/// </summary>
 		public void StopListening()
 		{
+			_wantsListening = false;
 			DisablePublishing();
 			if (_nfcAdapter != null)
-				_nfcAdapter.DisableForegroundDispatch(CurrentActivity);
+			{
+				try
+				{
+					_nfcAdapter.DisableForegroundDispatch(CrossNFC.lifecycleListener?.Activity);
+				}
+				catch (Java.Lang.IllegalStateException)
+				{
+				}
+			}
 
-			_isListening = false;
-			OnTagListeningStatusChanged?.Invoke(_isListening);
+			if (_isListening)
+			{
+				_isListening = false;
+				OnTagListeningStatusChanged?.Invoke(_isListening);
+			}
 		}
 
 		/// <summary>
@@ -581,10 +630,12 @@ namespace Plugin.NFC
 		/// </summary>
 		internal void HandleOnResume()
 		{
-			// Android 10 fix:
-			// If listening mode is already enable, we restart listening when activity is resumed
-			if (_isListening)
-				StartListening();
+			// Android removes the foreground dispatch when the activity pauses, and
+			// the initial StartListening (from Application.OnStart) can run before
+			// the activity is actually resumed. In both cases re-arm the dispatch
+			// here: OnResume is the only place where Android guarantees it succeeds.
+			if (_wantsListening)
+				EnableForegroundDispatchSafely();
 		}
 
         #region Private
