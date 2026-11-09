@@ -1,4 +1,5 @@
-﻿namespace Plugin.NFC.Maui.Sample
+﻿using Plugin.NFC;
+namespace Plugin.NFC.Maui.Sample
 {
     public static class MauiProgram
     {
@@ -7,6 +8,7 @@
             var builder = MauiApp.CreateBuilder();
             builder
                 .UseMauiApp<App>()
+                .
                 .ConfigureFonts(fonts =>
                 {
                     fonts.AddFont("OpenSans-Regular.ttf", "OpenSansRegular");
