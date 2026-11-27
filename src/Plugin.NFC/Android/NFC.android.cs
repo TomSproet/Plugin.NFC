@@ -52,6 +52,7 @@ namespace Plugin.NFC
         }
 
 		readonly NfcAdapter _nfcAdapter;
+		readonly NfcAdapter.IReaderCallback _readerCallback;
 
 		bool _isListening;
 		bool _wantsListening;
@@ -104,6 +105,7 @@ namespace Plugin.NFC
 		public NFCImplementation()
 		{
 			_nfcAdapter = NfcAdapter.GetDefaultAdapter(CurrentContext);
+			_readerCallback = new TagReaderCallback(OnReaderTagDiscovered);
 			Configuration = NfcConfiguration.GetDefaultConfiguration();
            
 		}
@@ -122,22 +124,24 @@ namespace Plugin.NFC
 			if (_nfcAdapter == null)
 				return;
 
-			// Register the intent to listen. The actual foreground dispatch can only
-			// be enabled while the activity is resumed; when this is called too early
-			// (e.g. from Application.OnStart, before the activity reached the resumed
-			// state) or while no activity is attached, keep the intent and re-arm on
-			// the next OnResume (see HandleOnResume).
 			_wantsListening = true;
 			_lastTechList = techList;
 
-			EnableForegroundDispatchSafely();
+			EnableReaderModeSafely();
 		}
 
 		/// <summary>
-		/// Enables the foreground dispatch without throwing when the activity is not
-		/// (yet) resumed. Idempotent: safe to call on every resume.
+		/// Enables reader mode: the supported replacement for the intent-based
+		/// foreground dispatch, which is deprecated since API 34 (and whose
+		/// ACTION_TAG_DISCOVERED fallback filter since API 37). On those Android
+		/// versions foreground-dispatched tags fall through to the system's default
+		/// tag screen and never reach the app. Reader mode delivers the tag directly
+		/// via a callback and suppresses the default screen while active. It may be
+		/// enabled at any lifecycle moment; the platform activates it while the
+		/// activity is resumed, so the "not resumed yet" race of
+		/// EnableForegroundDispatch is gone. Idempotent: safe to call on every resume.
 		/// </summary>
-		void EnableForegroundDispatchSafely()
+		void EnableReaderModeSafely()
 		{
 			if (!_wantsListening)
 				return;
@@ -152,39 +156,18 @@ namespace Plugin.NFC
 			var wasListening = _isListening;
 			try
 			{
-				var intent = new Intent(activity, activity.GetType()).AddFlags(ActivityFlags.SingleTop);
+				// Poll for all common tag technologies so every chip type is
+				// discovered. Keep the NDEF check enabled (no SkipNdefCheck) so
+				// GetTagInfo can still read the cached NDEF message.
+				var flags = NfcReaderFlags.NfcA | NfcReaderFlags.NfcB | NfcReaderFlags.NfcF
+					| NfcReaderFlags.NfcV | NfcReaderFlags.NfcBarcode;
 
-				// We don't use MonoAndroid12.0 as targetframework for easier backward compatibility:
-				// MonoAndroid12.0 needs JDK 11.
-				PendingIntentFlags pendingIntentFlags = 0;
-
-#if NET6_0_OR_GREATER
-				if (Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.S)
-					pendingIntentFlags |= PendingIntentFlags.Mutable;
-#else
-				if ((int)Android.OS.Build.VERSION.SdkInt >= 31) //Android.OS.BuildVersionCodes.S
-					pendingIntentFlags |= (PendingIntentFlags)33554432; //PendingIntentFlags.Mutable
-#endif
-
-				var pendingIntent = PendingIntent.GetActivity(activity, 0, intent, pendingIntentFlags);
-
-				var ndefFilter = new IntentFilter(NfcAdapter.ActionNdefDiscovered);
-				ndefFilter.AddDataType("*/*");
-
-				var tagFilter = new IntentFilter(NfcAdapter.ActionTagDiscovered);
-				tagFilter.AddCategory(Intent.CategoryDefault);
-
-				var filters = new IntentFilter[] { ndefFilter, tagFilter };
-
-				_nfcAdapter.EnableForegroundDispatch(activity, pendingIntent, filters, _lastTechList);
+				_nfcAdapter.EnableReaderMode(activity, _readerCallback, flags, null);
 
 				_isListening = true;
 			}
 			catch (Java.Lang.IllegalStateException)
 			{
-				// "Foreground dispatch can only be enabled when your activity is
-				// resumed": the activity exists but is not resumed yet (lifecycle/OEM
-				// timing). Keep _wantsListening and re-arm via HandleOnResume.
 				_isListening = false;
 			}
 			catch (Java.Lang.SecurityException)
@@ -209,7 +192,7 @@ namespace Plugin.NFC
 			{
 				try
 				{
-					_nfcAdapter.DisableForegroundDispatch(CrossNFC.lifecycleListener?.Activity);
+					_nfcAdapter.DisableReaderMode(CrossNFC.lifecycleListener?.Activity);
 				}
 				catch (Java.Lang.IllegalStateException)
 				{
@@ -603,22 +586,36 @@ namespace Plugin.NFC
 				return;
 
 			if (intent.Action == NfcAdapter.ActionTagDiscovered || intent.Action == NfcAdapter.ActionNdefDiscovered)
+				ProcessDiscoveredTag(intent.GetParcelableExtra(NfcAdapter.ExtraTag) as Tag);
+		}
+
+		/// <summary>
+		/// Reader mode delivers the tag directly via this callback (on the main
+		/// thread): no intent round-trip, so the system's default tag dispatch
+		/// screen never gets a chance to intercept it.
+		/// </summary>
+		void OnReaderTagDiscovered(Tag tag) => ProcessDiscoveredTag(tag);
+
+		/// <summary>
+		/// Central handling of a discovered tag, shared by the reader mode callback
+		/// and the (legacy) intent path.
+		/// </summary>
+		void ProcessDiscoveredTag(Tag tag)
+		{
+			if (tag == null)
+				return;
+
+			_currentTag = tag;
+			var nTag = GetTagInfo(_currentTag);
+			if (_isWriting)
 			{
-				_currentTag = intent.GetParcelableExtra(NfcAdapter.ExtraTag) as Tag;
-				if (_currentTag != null)
-				{
-					var nTag = GetTagInfo(_currentTag);
-					if (_isWriting)
-					{
-						// Write mode
-						OnTagDiscovered?.Invoke(nTag, _isFormatting);
-					}
-					else
-					{
-                        // Read mode
-                        OnMessageReceivedReal?.Invoke(nTag);
-					}
-				}
+				// Write mode
+				OnTagDiscovered?.Invoke(nTag, _isFormatting);
+			}
+			else
+			{
+				// Read mode
+				OnMessageReceivedReal?.Invoke(nTag);
 			}
 		}
 
@@ -630,12 +627,14 @@ namespace Plugin.NFC
 		/// </summary>
 		internal void HandleOnResume()
 		{
-			// Android removes the foreground dispatch when the activity pauses, and
-			// the initial StartListening (from Application.OnStart) can run before
-			// the activity is actually resumed. In both cases re-arm the dispatch
-			// here: OnResume is the only place where Android guarantees it succeeds.
+			// While the activity is paused the platform suspends reader mode, and the
+			// initial StartListening can have run before the adapter was enabled (or
+			// before the activity existed at all). Re-arm here: EnableReaderMode has
+			// no "activity must be resumed" requirement, but anchoring the arm to a
+			// lifecycle moment keeps the retry paths (watchdog, NFC-aan) working.
+			// Idempotent.
 			if (_wantsListening)
-				EnableForegroundDispatchSafely();
+				EnableReaderModeSafely();
 		}
 
         #region Private
@@ -804,6 +803,21 @@ namespace Plugin.NFC
 		}
 
         #endregion
+
+		/// <summary>
+		/// Reader mode callback: forwards a discovered tag to NFCImplementation.
+		/// </summary>
+		class TagReaderCallback : Java.Lang.Object, NfcAdapter.IReaderCallback
+		{
+			readonly Action<Tag> _onTagDiscovered;
+
+			public TagReaderCallback(Action<Tag> onTagDiscovered)
+			{
+				_onTagDiscovered = onTagDiscovered;
+			}
+
+			public void OnTagDiscovered(Tag tag) => _onTagDiscovered?.Invoke(tag);
+		}
 
         #region NFC Status Event Listener
 
